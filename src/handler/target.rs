@@ -226,7 +226,11 @@ impl Target {
     }
 
     pub fn on_event(&mut self, event: CdpEventMessage) {
-        let CdpEventMessage { params, method, .. } = event;
+        let CdpEventMessage {
+            params,
+            method,
+            session_id,
+        } = event;
         match &params {
             // `FrameManager` events
             CdpEvent::PageFrameAttached(ev) => self
@@ -258,14 +262,27 @@ impl Target {
             // `Target` events
             CdpEvent::TargetAttachedToTarget(ev) => {
                 // Out-of-process iframes get no `Page`, so enable their metrics here, before they
-                // resume: the counters only include work done after `Performance.enable`.
+                // resume: the counters only include work done after `Performance.enable`. They
+                // also auto-attach their own out-of-process iframes, which then come to this
+                // target the same way.
                 if "iframe" == &ev.target_info.r#type {
                     let enable_performance = performance::EnableParams::default();
+                    let attach = SetAutoAttachParams::builder()
+                        .flatten(true)
+                        .auto_attach(true)
+                        .wait_for_debugger_on_start(true)
+                        .build()
+                        .unwrap();
 
                     self.queued_events.push_back(TargetEvent::Request(Request {
                         method: enable_performance.identifier(),
                         session_id: Some(ev.session_id.clone().into()),
                         params: serde_json::to_value(enable_performance).unwrap(),
+                    }));
+                    self.queued_events.push_back(TargetEvent::Request(Request {
+                        method: attach.identifier(),
+                        session_id: Some(ev.session_id.clone().into()),
+                        params: serde_json::to_value(attach).unwrap(),
                     }));
                 }
 
@@ -286,7 +303,7 @@ impl Target {
 
                     self.queued_events.push_back(TargetEvent::Request(Request {
                         method: detach_command.identifier(),
-                        session_id: self.session_id.clone().map(Into::into),
+                        session_id: session_id.clone(),
                         params: serde_json::to_value(detach_command).unwrap(),
                     }));
                 }

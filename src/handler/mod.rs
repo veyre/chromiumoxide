@@ -71,6 +71,10 @@ pub struct Handler {
     ///
     /// There can be multiple sessions per target.
     sessions: HashMap<SessionId, Session>,
+    /// Sessions of the targets a page auto-attached (out-of-process iframes, workers), with the
+    /// page. With auto-attach enabled on an iframe's session too, the targets nested in it attach
+    /// through that session, so its `Target` events go to the page, which resumes the new target.
+    child_sessions: HashMap<SessionId, TargetId>,
     /// The websocket connection to the chromium instance
     conn: Connection<CdpEventMessage>,
     /// Evicts timed out requests periodically
@@ -115,6 +119,7 @@ impl Handler {
             targets: Default::default(),
             navigations: Default::default(),
             sessions: Default::default(),
+            child_sessions: Default::default(),
             conn,
             evict_command_timeout: PeriodicJob::new(config.request_timeout),
             next_navigation_id: 0,
@@ -398,10 +403,27 @@ impl Handler {
     /// Process an incoming event read from the websocket
     fn on_event(&mut self, event: CdpEventMessage) {
         if let Some(ref session_id) = event.session_id {
-            if let Some(session) = self.sessions.get(session_id.as_str()) {
-                if let Some(target) = self.targets.get_mut(session.target_id()) {
-                    return target.on_event(event);
+            let target_id = match self.sessions.get(session_id.as_str()) {
+                Some(session) => Some(session.target_id()),
+                None => match &event.params {
+                    CdpEvent::TargetAttachedToTarget(_) | CdpEvent::TargetDetachedFromTarget(_) => {
+                        self.child_sessions.get(session_id.as_str())
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(target) = target_id.and_then(|id| self.targets.get_mut(id)) {
+                match &event.params {
+                    CdpEvent::TargetAttachedToTarget(ev) => {
+                        self.child_sessions
+                            .insert(ev.session_id.clone(), target.target_id().clone());
+                    }
+                    CdpEvent::TargetDetachedFromTarget(ev) => {
+                        self.child_sessions.remove(&ev.session_id);
+                    }
+                    _ => {}
                 }
+                return target.on_event(event);
             }
         }
         let CdpEventMessage { params, method, .. } = event;
@@ -467,6 +489,8 @@ impl Handler {
 
     /// Fired when the target was destroyed in the browser
     fn on_target_destroyed(&mut self, event: EventTargetDestroyed) {
+        self.child_sessions
+            .retain(|_, target_id| *target_id != event.target_id);
         if let Some(target) = self.targets.remove(&event.target_id) {
             // TODO shutdown?
             if let Some(session) = target.session_id() {
